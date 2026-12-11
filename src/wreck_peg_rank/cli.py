@@ -35,6 +35,8 @@ def run_demo() -> dict:
             "command": "demo", "batch_id": result["batch_id"], "intake": result["intake"],
             "decay_gate": result["decay_gate"], "step": result["step"],
             "five_state_audit": result["five_state_audit"], "top_3_plans": result["ranked_plans"][:3],
+            "board": result.get("board"), "specimen_boards": result.get("specimen_boards"),
+            "recommendations": result.get("recommendations"),
             "archive": pipeline.archive_summary(),
         }
     finally:
@@ -73,10 +75,72 @@ def run_fault_replay() -> dict:
         clean_pipe.close()
 
 
+def run_board_demo() -> dict:
+    """End-to-end narrative: per-specimen boards, grade zones, late retest, old-board audit."""
+    from wreck_peg_rank.conserve_audit.service import verify_board_equivalence
+    from wreck_peg_rank.specimen_board.scenario import (
+        NARRATIVE_RETEST,
+        NARRATIVE_RETEST_ID,
+        build_narrative_records,
+    )
+
+    records = build_narrative_records()
+    pipeline = WreckPegPipeline(db_path=":memory:")
+    try:
+        first = pipeline.process_batch(
+            "board-demo-batch-001", records, rule_epoch="peg-v2.1",
+            shard_id="board-demo-shard", batch_size=2,
+        )
+        first_recs = {b["specimen_id"]: (b["recommendation"] or {}).get("plan_code")
+                      for b in first["specimen_boards"]["boards"]}
+
+        retest = pipeline.apply_retest(
+            NARRATIVE_RETEST, retest_id=NARRATIVE_RETEST_ID, rule_epoch="peg-v2.1",
+        )
+        after_recs = {b["specimen_id"]: (b["recommendation"] or {}).get("plan_code")
+                      for b in retest["specimen_boards"]["boards"]}
+
+        old_board = pipeline.query_boards(board_id=retest["reconciliation"]["old_board_id"])
+        old_drift_rec = next(
+            (b["recommendation"]["plan_code"] for b in old_board["board"]["boards"]
+             if b["specimen_id"] == "HULL-DRIFT-1" and b["recommendation"]),
+            None,
+        )
+        current_drift_board = pipeline.query_boards(rule_epoch="peg-v2.1", specimen_id="HULL-DRIFT-1")
+        equivalence = verify_board_equivalence(records, rule_epoch="peg-v2.1", batch_size=2, seed=2026)
+
+        return {
+            "command": "board-demo",
+            "first_board_recommendations": first_recs,
+            "after_retest_recommendations": after_recs,
+            "old_board_drift_recommendation_preserved": old_drift_rec,
+            "current_specimen_history_versions": [
+                {"board_version": item["board_version"], "trigger": item["trigger"],
+                 "recommendation": ((item.get("board") or {}).get("recommendation") or {}).get("plan_code")}
+                for item in current_drift_board["specimen_history"]
+            ],
+            "reconciliation": retest["reconciliation"],
+            "reliability_after_retest": retest["reliability"],
+            "grade_zones": retest["grade_zones"],
+            "board_equivalence": equivalence.to_dict(),
+            "assertions": {
+                "drift_plan_won_before_retest": first_recs.get("HULL-DRIFT-1") == "PEG-1500-DRIFT",
+                "reliable_plan_wins_after_retest": after_recs.get("HULL-DRIFT-1") == "PEG-1500-RELIABLE",
+                "zone_violation_never_selected": after_recs.get("HULL-ZONE-2") == "PEG-400-OK",
+                "flagged_drift_protected_immediately": first_recs.get("HULL-FLAG-3") == "PEG-1500-USABLE",
+                "old_board_still_reconciles": old_drift_rec == "PEG-1500-DRIFT",
+                "board_equivalence_holds": equivalence.equivalent,
+            },
+        }
+    finally:
+        pipeline.close()
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="wreck_peg_rank", description="Waterlogged shipwreck timber PEG consolidation ranking engine")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("demo", help="Run end-to-end PEG ranking and five-state equivalence demo")
+    sub.add_parser("board-demo", help="Run per-specimen board, grade-zone, drift retest, and reconciliation demo")
     bench_p = sub.add_parser("bench", help="Run O(N) throughput, P95, and tracemalloc benchmark")
     bench_p.add_argument("--specimens", type=int, default=600, help="Number of timber records")
     bench_p.add_argument("--batch-size", type=int, default=24, help="Micro-batch partition size")
@@ -93,6 +157,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.command == "demo":
         print(json.dumps(run_demo(), ensure_ascii=False, indent=2))
+        return 0
+    if args.command == "board-demo":
+        print(json.dumps(run_board_demo(), ensure_ascii=False, indent=2))
         return 0
     if args.command == "bench":
         report = run_linear_benchmark(args.specimens, args.batch_size, args.epoch)

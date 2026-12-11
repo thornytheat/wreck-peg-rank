@@ -40,6 +40,14 @@ class TimberPlanRecord:
     rule_epoch: str = "peg-v2.1"
     shard_id: str = "shard-default"
     metadata: dict[str, Any] = field(default_factory=dict)
+    # Phase-3 reading reliability / probe drift provenance. All optional and
+    # default to the historical "trusted reading" behaviour so old payloads and
+    # the baseline five-state equivalence are unchanged.
+    probe_id: str = ""
+    reading_status: str = "reliable"
+    drift_offset_c: float | None = None
+    drift_detected: bool = False
+    retest_id: str = ""
 
     def canonical_key(self) -> tuple[str, str, str]:
         return (
@@ -68,6 +76,12 @@ class TimberPlanRecord:
             "target_retention": self.target_retention,
             "rule_epoch": self.rule_epoch,
             "shard_id": self.shard_id,
+            "probe_id": self.probe_id,
+            "reading_status": self.reading_status,
+            "drift_offset_c": self.drift_offset_c,
+            "drift_detected": self.drift_detected,
+            "retest_id": self.retest_id,
+            "metadata": dict(self.metadata),
         }
 
 

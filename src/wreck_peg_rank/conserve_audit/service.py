@@ -10,6 +10,7 @@ from typing import Sequence
 from wreck_peg_rank.bath_combiner.service import reduce_contributions
 from wreck_peg_rank.decay_gate.service import apply_decay_gate, default_decay_gate_policy
 from wreck_peg_rank.polymer_norm.service import build_epoch_norm_profile, normalize_batch
+from wreck_peg_rank.specimen_board.service import build_board_set_from_gated
 from wreck_peg_rank.soak_ranker.contracts import RankedPlanItem
 from wreck_peg_rank.soak_ranker.service import (
     SoakRankerAccumulator,
@@ -20,7 +21,7 @@ from wreck_peg_rank.soak_ranker.service import (
 from wreck_peg_rank.timber_intake.contracts import TimberPlanRecord
 from wreck_peg_rank.timber_intake.service import clip_and_mask_batch, slice_micro_batches
 
-from .contracts import BenchmarkPoint, BenchmarkReport, FiveStateAuditReport, RankConsistencyReport
+from .contracts import BenchmarkPoint, BenchmarkReport, BoardEquivalenceReport, FiveStateAuditReport, RankConsistencyReport
 
 
 def _plan_key(item: RankedPlanItem) -> tuple[str, str, str]:
@@ -212,3 +213,133 @@ def run_linear_benchmark(specimen_count: int = 600, batch_size: int = 24, rule_e
     time_factor = points[-1].elapsed_ms / max(points[0].elapsed_ms, 0.05)
     scaling_ratio = time_factor / max(size_factor, 1.0)
     return BenchmarkReport(tuple(points), scaling_ratio, scaling_ratio <= 2.5)
+
+
+def _board_signature(board_set) -> tuple[tuple[tuple[str, str, str] | None, ...], tuple[tuple[str, str, str], ...]]:
+    """Return (recommendation keys per specimen, full per-board entry key order)."""
+    recs = tuple(board.recommendation_key() for board in board_set.boards)
+    orders = tuple(tuple(entry.canonical_key if hasattr(entry, "canonical_key")
+                        else (entry.specimen_id, entry.plan_code, entry.tank_slot) for entry in board.entries)
+                  for board in board_set.boards)
+    return recs, orders
+
+
+def verify_board_equivalence(
+    records: Sequence[TimberPlanRecord],
+    rule_epoch: str = "peg-v2.1",
+    batch_size: int = 4,
+    seed: int = 42,
+    tolerance: float = 1e-11,
+) -> BoardEquivalenceReport:
+    """Verify current boards and weights agree across whole/micro/shuffled/sharded/resume modes.
+
+    The resume mode splits micro-batches at an interruption point and transfers
+    the pending fixed-point reduction into a fresh accumulator before continuing,
+    mirroring crash recovery via the mergeable reduction buffer.
+    """
+    norm_profile = build_epoch_norm_profile(rule_epoch)
+    gate_policy = default_decay_gate_policy()
+    ranker_cfg = load_ranker_config(rule_epoch)
+
+    def _prepare(raw_seq: Sequence[TimberPlanRecord]):
+        masked, _ = clip_and_mask_batch(raw_seq)
+        vecs, _ = normalize_batch(masked, norm_profile)
+        gated, _ = apply_decay_gate(vecs, gate_policy)
+        return masked, gated
+
+    masked_all, gated_full = _prepare(records)
+
+    acc_full = SoakRankerAccumulator(ranker_cfg)
+    acc_full.accumulate_micro_batch(gated_full)
+    step_full = acc_full.finalize_step()
+    board_full = build_board_set_from_gated(gated_full, step_full.updated_weights, rule_epoch)
+
+    acc_single = SoakRankerAccumulator(ranker_cfg)
+    for item in gated_full:
+        acc_single.accumulate_micro_batch([item])
+    step_single = acc_single.finalize_step()
+    board_single = build_board_set_from_gated(gated_full, step_single.updated_weights, rule_epoch)
+
+    partitions = slice_micro_batches(masked_all, batch_size=max(1, batch_size), active_only=True)
+    part_gated: list[list] = []
+    acc_micro = SoakRankerAccumulator(ranker_cfg)
+    for part in partitions:
+        part_vecs, _ = normalize_batch(part.records, norm_profile)
+        part_gated_item, _ = apply_decay_gate(part_vecs, gate_policy)
+        part_gated.append(part_gated_item)
+        acc_micro.accumulate_micro_batch(part_gated_item)
+    step_micro = acc_micro.finalize_step()
+    board_micro = build_board_set_from_gated(gated_full, step_micro.updated_weights, rule_epoch)
+
+    shuffled_records = list(records)
+    random.Random(seed).shuffle(shuffled_records)
+    _, gated_shuf = _prepare(shuffled_records)
+    acc_shuf = SoakRankerAccumulator(ranker_cfg)
+    acc_shuf.accumulate_micro_batch(gated_shuf)
+    step_shuf = acc_shuf.finalize_step()
+    board_shuf = build_board_set_from_gated(gated_shuf, step_shuf.updated_weights, rule_epoch)
+
+    by_shard: dict[str, list[TimberPlanRecord]] = {}
+    for rec in records:
+        by_shard.setdefault(rec.shard_id, []).append(rec)
+    acc_sharded = SoakRankerAccumulator(ranker_cfg)
+    for shard_key in sorted(by_shard, reverse=True):
+        _, shard_gated = _prepare(by_shard[shard_key])
+        contribs = build_plan_contributions(shard_gated, ranker_cfg.initial_weights, rule_epoch)
+        acc_sharded.absorb_shard_reduction(
+            reduce_contributions(contribs, rule_epoch, len(ranker_cfg.initial_weights))
+        )
+    step_sharded = acc_sharded.finalize_step()
+    board_sharded = build_board_set_from_gated(gated_full, step_sharded.updated_weights, rule_epoch)
+
+    # Interrupt/resume: consume the first half of the micro partitions, persist
+    # the pending reduction into a brand-new accumulator, then resume the rest.
+    split_at = max(1, len(partitions) // 2) if partitions else 0
+    acc_before = SoakRankerAccumulator(ranker_cfg)
+    for chunk in part_gated[:split_at]:
+        acc_before.accumulate_micro_batch(chunk)
+    resumed = SoakRankerAccumulator(ranker_cfg)
+    if split_at:
+        resumed.absorb_shard_reduction(acc_before.pending_reduction)
+    for chunk in part_gated[split_at:]:
+        resumed.accumulate_micro_batch(chunk)
+    step_resume = resumed.finalize_step()
+    board_resume = build_board_set_from_gated(gated_full, step_resume.updated_weights, rule_epoch)
+
+    modes = {
+        "full_batch": (step_full, board_full),
+        "single": (step_single, board_single),
+        "micro_batch": (step_micro, board_micro),
+        "shuffled": (step_shuf, board_shuf),
+        "sharded": (step_sharded, board_sharded),
+        "resumed": (step_resume, board_resume),
+    }
+    full_sig = _board_signature(board_full)
+    max_w_diff = 0.0
+    max_s_diff = 0.0
+    recs_identical = True
+    orders_identical = True
+    digests: dict[str, str] = {}
+    for mode_name, (step_res, board_set) in modes.items():
+        digests[mode_name] = board_set.digest
+        max_w_diff = max(max_w_diff, max((abs(a - b) for a, b in zip(step_full.updated_weights, step_res.updated_weights)), default=0.0))
+        for base_entry, mode_entry in zip(board_full.boards, board_set.boards):
+            for e1, e2 in zip(base_entry.entries, mode_entry.entries):
+                max_s_diff = max(max_s_diff, abs(e1.raw_score - e2.raw_score))
+        sig = _board_signature(board_set)
+        recs_identical = recs_identical and sig[0] == full_sig[0]
+        orders_identical = orders_identical and sig[1] == full_sig[1]
+
+    resume_match = max(
+        abs(a - b) for a, b in zip(step_micro.updated_weights, step_resume.updated_weights)
+    ) <= tolerance
+    equivalent = (
+        max_w_diff <= tolerance and max_s_diff <= tolerance
+        and recs_identical and orders_identical and resume_match
+        and len(set(digests.values())) == 1
+    )
+    active_count = step_full.active_count
+    return BoardEquivalenceReport(
+        rule_epoch, active_count, equivalent, max_w_diff, max_s_diff,
+        recs_identical, orders_identical, resume_match, digests,
+    )

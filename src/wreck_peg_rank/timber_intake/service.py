@@ -48,6 +48,40 @@ def _to_float(value: Any, default: float) -> float:
         return default
 
 
+def _first_nonempty(item: dict[str, Any], keys: Sequence[str], metadata_keys: Sequence[str] = ()) -> Any:
+    """Return the first present, non-empty value across top-level aliases and metadata."""
+    for key in keys:
+        if key in item and item[key] is not None and item[key] != "":
+            return item[key]
+    metadata = item.get("metadata")
+    if isinstance(metadata, dict):
+        for key in metadata_keys:
+            if key in metadata and metadata[key] is not None and metadata[key] != "":
+                return metadata[key]
+    return None
+
+
+def _to_optional_float_strict(value: Any) -> float | None:
+    if value is None or value == "":
+        return None
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if math.isfinite(parsed) else None
+
+
+def _truthy_flag(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return False
+    if isinstance(value, (int, float)):
+        return value != 0
+    text = str(value).strip().lower()
+    return text in {"1", "true", "yes", "y", "drift", "drifted", "漂移", "是"}
+
+
 def parse_timber_records(
     raw_items: Iterable[TimberPlanRecord | dict[str, Any]],
     default_rule_epoch: str = "peg-v2.1",
@@ -61,6 +95,40 @@ def parse_timber_records(
             continue
         if not isinstance(item, dict):
             raise TypeError(f"Expected TimberPlanRecord or dict, got {type(item).__name__}")
+        metadata = dict(item.get("metadata") or {})
+        reading_status = str(
+            _first_nonempty(
+                item,
+                ("reading_status", "reading_state", "trust_status", "sensor_status", "probe_reading_status"),
+                ("reading_status", "reading_state", "trust_status"),
+            )
+            or metadata.get("reading_status")
+            or "reliable"
+        ).strip()
+        probe_id = str(
+            _first_nonempty(item, ("probe_id", "sensor_id", "probe", "probe_code"), ("probe_id", "sensor_id", "probe"))
+            or metadata.get("probe_id")
+            or ""
+        ).strip()
+        drift_offset = _to_optional_float_strict(
+            _first_nonempty(
+                item,
+                ("drift_offset_c", "drift_offset", "zero_offset_c", "zero_offset", "sensor_drift_offset"),
+                ("drift_offset_c", "drift_offset", "zero_offset"),
+            )
+        )
+        drift_detected = _truthy_flag(
+            _first_nonempty(
+                item,
+                ("drift_detected", "probe_drift", "drift_flag", "sensor_drift", "drifted"),
+                ("drift_detected", "probe_drift", "drift_flag"),
+            )
+        )
+        retest_id = str(
+            _first_nonempty(item, ("retest_id", "retest_batch_id", "复测_id"), ("retest_id",))
+            or metadata.get("retest_id")
+            or ""
+        ).strip()
         records.append(TimberPlanRecord(
             specimen_id=str(item.get("specimen_id", "")),
             plan_code=str(item.get("plan_code", "")),
@@ -80,7 +148,12 @@ def parse_timber_records(
             target_retention=max(0.0, min(1.0, _to_float(item.get("target_retention"), 0.75))),
             rule_epoch=str(item.get("rule_epoch") or default_rule_epoch),
             shard_id=str(item.get("shard_id") or default_shard_id),
-            metadata=dict(item.get("metadata") or {}),
+            metadata=metadata,
+            probe_id=probe_id,
+            reading_status=reading_status,
+            drift_offset_c=drift_offset,
+            drift_detected=drift_detected,
+            retest_id=retest_id,
         ))
     return records
 

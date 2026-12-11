@@ -6,7 +6,7 @@ import json
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from wreck_peg_rank.hull_archive.contracts import BatchConflictError, OptimisticLockError
 from wreck_peg_rank.soak_ranker.contracts import RuleEpochMismatchError
@@ -18,7 +18,14 @@ ROUTES_SPEC: list[dict[str, str]] = [
     {"method": "GET", "path": "/routes", "summary": "List available JSON API endpoints"},
     {"method": "POST", "path": "/wreck/peg/rank", "summary": "Ingest timber PEG batch and rerank"},
     {"method": "GET", "path": "/wreck/archive", "summary": "Inspect rule epochs, checkpoints, shards"},
+    {"method": "GET", "path": "/wreck/boards", "summary": "Per-specimen current board, archived versions, specimen history"},
+    {"method": "GET", "path": "/wreck/specimen-boards", "summary": "Alias of /wreck/boards"},
+    {"method": "GET", "path": "/wreck/board-reconciliation", "summary": "Reconcile two immutable board versions"},
     {"method": "POST", "path": "/wreck/shards/retract", "summary": "Retract tank shard and rollback"},
+    {"method": "POST", "path": "/wreck/retests", "summary": "Apply late-arriving probe retest and republish boards"},
+    {"method": "POST", "path": "/wreck/peg/retest", "summary": "Alias of POST /wreck/retests"},
+    {"method": "POST", "path": "/wreck/drift/baseline", "summary": "Register probe/slot drift baseline and republish boards"},
+    {"method": "POST", "path": "/wreck/boards/reconcile", "summary": "Reconcile old and current board versions"},
     {"method": "POST", "path": "/wreck/rules", "summary": "Register or update PEG rule epoch"},
 ]
 
@@ -67,30 +74,61 @@ class WreckPegRequestHandler(BaseHTTPRequestHandler):
         return parsed
 
     def do_GET(self) -> None:  # noqa: N802
-        path = urlparse(self.path).path
-        if path == "/healthz":
-            summary = self.server.pipeline.archive_summary()
-            self._send_json(
-                HTTPStatus.OK,
-                {
-                    "status": "ok",
-                    "service": "wreck_peg_rank",
-                    "journal_mode": summary["journal_mode"],
-                    "batch_count": summary["batch_count"],
-                    "active_shards": len(summary["active_shards"]),
-                },
-            )
-            return
+        parsed_url = urlparse(self.path)
+        path = parsed_url.path
+        query = {key: values[0] for key, values in parse_qs(parsed_url.query).items()}
+        try:
+            if path == "/healthz":
+                summary = self.server.pipeline.archive_summary()
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "status": "ok",
+                        "service": "wreck_peg_rank",
+                        "journal_mode": summary["journal_mode"],
+                        "batch_count": summary["batch_count"],
+                        "active_shards": len(summary["active_shards"]),
+                        "board_count": summary["board_count"],
+                        "retest_count": summary["retest_count"],
+                        "drift_baseline_count": summary["drift_baseline_count"],
+                    },
+                )
+                return
 
-        if path == "/routes":
-            self._send_json(HTTPStatus.OK, {"routes": ROUTES_SPEC})
-            return
+            if path == "/routes":
+                self._send_json(HTTPStatus.OK, {"routes": ROUTES_SPEC})
+                return
 
-        if path == "/wreck/archive":
-            self._send_json(HTTPStatus.OK, self.server.pipeline.archive_summary())
-            return
+            if path == "/wreck/archive":
+                self._send_json(HTTPStatus.OK, self.server.pipeline.archive_summary())
+                return
 
-        self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown route: GET {path}"})
+            if path in {"/wreck/boards", "/wreck/specimen-boards"}:
+                result = self.server.pipeline.query_boards(
+                    rule_epoch=str(query.get("rule_epoch", "peg-v2.1")),
+                    board_id=query.get("board_id") or None,
+                    specimen_id=query.get("specimen_id") or None,
+                    include_history=str(query.get("history", "true")).lower() not in {"0", "false", "no"},
+                )
+                self._send_json(HTTPStatus.OK, result)
+                return
+
+            if path == "/wreck/board-reconciliation":
+                old_board_id = str(query.get("old_board_id", "")).strip()
+                if not old_board_id:
+                    raise ValueError("'old_board_id' query parameter is required")
+                result = self.server.pipeline.reconcile_board_versions(
+                    old_board_id=old_board_id,
+                    new_board_id=query.get("new_board_id") or None,
+                )
+                self._send_json(HTTPStatus.OK, result)
+                return
+
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown route: GET {path}"})
+        except KeyError as exc:
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
+        except (ValueError, TypeError) as exc:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
 
     def do_POST(self) -> None:  # noqa: N802
         path = urlparse(self.path).path
@@ -123,6 +161,46 @@ class WreckPegRequestHandler(BaseHTTPRequestHandler):
                     raise ValueError("'shard_id' is required")
                 reason = str(body.get("reason", "contaminated_bath_retraction"))
                 result = self.server.pipeline.retract_shard(shard_id=shard_id, reason=reason)
+                self._send_json(HTTPStatus.OK, result)
+                return
+
+            if path in {"/wreck/retests", "/wreck/retest", "/wreck/peg/retest"}:
+                observations = body.get("items") or body.get("observations") or body.get("retests") or body.get("records")
+                if not isinstance(observations, list) or not observations:
+                    raise ValueError("'items' must be a non-empty JSON list of retest observations")
+                retest_id = body.get("retest_id") or body.get("retest_idempotency_key")
+                result = self.server.pipeline.apply_retest(
+                    observations=observations,
+                    retest_id=str(retest_id) if retest_id else None,
+                    rule_epoch=body.get("rule_epoch") or None,
+                )
+                self._send_json(HTTPStatus.OK, result)
+                return
+
+            if path in {"/wreck/drift/baseline", "/wreck/drift/calibrate", "/wreck/probe-drift", "/wreck/peg/drift"}:
+                result = self.server.pipeline.register_drift_baseline(
+                    probe_key=body.get("probe_key") or None,
+                    probe_id=str(body.get("probe_id", "") or body.get("sensor_id", "")),
+                    tank_slot=str(body.get("tank_slot", "") or ""),
+                    zero_offset=body.get("zero_offset") if body.get("zero_offset") is not None else body.get("drift_offset"),
+                    observed=body.get("observed"),
+                    reference=body.get("reference"),
+                    threshold=body.get("threshold"),
+                    status=body.get("status") or body.get("drift_status"),
+                    detail=str(body.get("detail", "")),
+                    rule_epoch=str(body.get("rule_epoch", "peg-v2.1")),
+                )
+                self._send_json(HTTPStatus.OK, result)
+                return
+
+            if path == "/wreck/boards/reconcile":
+                old_board_id = str(body.get("old_board_id", "")).strip()
+                if not old_board_id:
+                    raise ValueError("'old_board_id' is required")
+                result = self.server.pipeline.reconcile_board_versions(
+                    old_board_id=old_board_id,
+                    new_board_id=body.get("new_board_id") or None,
+                )
                 self._send_json(HTTPStatus.OK, result)
                 return
 

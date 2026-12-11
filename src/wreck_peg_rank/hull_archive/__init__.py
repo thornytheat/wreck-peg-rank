@@ -4,7 +4,10 @@ from .contracts import (
     ArchiveSnapshot,
     BatchConflictError,
     BatchReceipt,
+    BoardSnapshotRecord,
+    DriftBaselineRecord,
     OptimisticLockError,
+    RetestRecord,
     RuleEpochRecord,
     ShardLedgerEntry,
     WeightCheckpoint,
@@ -12,6 +15,7 @@ from .contracts import (
 from .service import HullArchiveStore, compute_payload_digest
 
 __all__ = [
-    "ArchiveSnapshot", "BatchConflictError", "BatchReceipt", "HullArchiveStore",
-    "OptimisticLockError", "RuleEpochRecord", "ShardLedgerEntry", "WeightCheckpoint", "compute_payload_digest",
+    "ArchiveSnapshot", "BatchConflictError", "BatchReceipt", "BoardSnapshotRecord",
+    "DriftBaselineRecord", "HullArchiveStore", "OptimisticLockError", "RetestRecord",
+    "RuleEpochRecord", "ShardLedgerEntry", "WeightCheckpoint", "compute_payload_digest",
 ]

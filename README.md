@@ -22,9 +22,12 @@ PYTHONPATH=src pytest -q
 
 ```bash
 PYTHONPATH=src python3 -m wreck_peg_rank demo
+PYTHONPATH=src python3 -m wreck_peg_rank board-demo
 PYTHONPATH=src python3 -m wreck_peg_rank bench --specimens 600 --batch-size 24
 PYTHONPATH=src python3 -m wreck_peg_rank fault-replay
 ```
+
+`board-demo` 复现“探头漂移高分方案挤掉同件可用方案 → 每件舱木单独出榜 → 牌号温区越界不可选 → 晚到复测生效换榜 → 旧榜留档对账”的完整链路，并输出六态（含中断续跑）榜等价审计。
 
 启动本机 HTTP JSON 服务（默认监听 `127.0.0.1:18557`，持久化至临时或指定 SQLite 文件）：
 
@@ -52,9 +55,13 @@ PYTHONPATH=src python3 -m wreck_peg_rank serve --host 127.0.0.1 --port 18557 --d
 
 - `GET /healthz`：服务健康检查与当前档案摘要
 - `GET /routes`：列出所有已注册接口路由
-- `POST /wreck/peg/rank`：提交舱木与 PEG 方案批次并返回精排清单与归档回执
+- `POST /wreck/peg/rank`：提交舱木与 PEG 方案批次并返回精排清单、逐件榜与归档回执
 - `GET /wreck/archive`：查看规则代次、检查点修订号与槽位账本
+- `GET /wreck/boards`：查看某代次当前逐件榜、历史榜版本与单件跨版本榜史（`board_id`/`specimen_id` 查询）
+- `GET /wreck/board-reconciliation`：对账两个榜版本的推荐迁移与评分残差
 - `POST /wreck/shards/retract`：撤回指定异常浸泡槽并原子回滚重算权重
+- `POST /wreck/retests`：提交晚到复测（幂等），叠加修正/漂移结论并重放发布新榜，旧榜保留对账
+- `POST /wreck/drift/baseline`：登记探头/槽位漂移基线并立即重投影当前榜，防止失准推荐跨并发换版复活
 - `POST /wreck/rules`：注册或查询加固规则代次配置
 
 ## 可选容器运行方式

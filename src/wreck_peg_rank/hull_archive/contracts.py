@@ -96,3 +96,54 @@ class ArchiveSnapshot:
     active_shards: tuple[str, ...]
     retracted_shards: tuple[str, ...]
     batch_count: int
+    board_count: int = 0
+    current_board_ids: tuple[str, ...] = ()
+    retest_count: int = 0
+    drift_baseline_count: int = 0
+
+
+@dataclass(frozen=True)
+class BoardSnapshotRecord:
+    """Immutable versioned per-specimen board projection retained for reconciliation."""
+
+    board_id: str
+    rule_epoch: str
+    board_version: int
+    trigger: str
+    batch_id: str
+    parent_board_id: str
+    digest: str
+    board_payload: dict[str, Any]
+    weights: tuple[float, ...]
+    created_at: str
+
+
+@dataclass(frozen=True)
+class RetestRecord:
+    """Idempotent late-arriving retest envelope and its applied observations."""
+
+    retest_id: str
+    payload_digest: str
+    rule_epoch: str
+    status: str
+    items_payload: list[dict[str, Any]]
+    board_id: str
+    response_payload: dict[str, Any]
+    created_at: str
+    replayed: bool = False
+
+
+@dataclass(frozen=True)
+class DriftBaselineRecord:
+    """Persisted per-probe / per-slot drift baseline."""
+
+    probe_key: str
+    tank_slot: str
+    probe_id: str
+    rule_epoch: str
+    zero_offset: float
+    drift_magnitude: float
+    threshold: float
+    status: str
+    detail: str
+    updated_at: str

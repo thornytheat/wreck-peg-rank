@@ -98,3 +98,31 @@ class BenchmarkReport:
             "linear_ok": self.linear_ok,
             "points": [pt.to_dict() for pt in self.points],
         }
+
+
+@dataclass(frozen=True)
+class BoardEquivalenceReport:
+    """Equivalence of current boards and weights across whole/chunk/shuffle/shard/resume modes."""
+
+    rule_epoch: str
+    active_count: int
+    equivalent: bool
+    max_weight_diff: float
+    max_score_diff: float
+    recommendations_identical: bool
+    board_orders_identical: bool
+    resume_weights_match: bool
+    digests_by_mode: dict[str, str]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "rule_epoch": self.rule_epoch,
+            "active_count": self.active_count,
+            "equivalent": self.equivalent,
+            "max_weight_diff": self.max_weight_diff,
+            "max_score_diff": self.max_score_diff,
+            "recommendations_identical": self.recommendations_identical,
+            "board_orders_identical": self.board_orders_identical,
+            "resume_weights_match": self.resume_weights_match,
+            "digests_by_mode": dict(self.digests_by_mode),
+        }

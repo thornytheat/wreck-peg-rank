@@ -57,6 +57,7 @@ class NormalizedTimberVector:
     raw_bath_temp_c: float | None
     raw_bath_conc_pct: float | None
     raw_chloride_ppm: float | None
+    raw_peg_molecular_weight: float | None = None
 
     @property
     def missing_count(self) -> int:

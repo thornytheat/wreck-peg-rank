@@ -13,10 +13,13 @@
 ```text
 timber_intake
    ├──> polymer_norm
-   │       ├──> decay_gate
+   │       ├──> decay_gate (含 drift 探头漂移基线/读数信任裁决)
    │       │       └──> bath_combiner ──> soak_ranker ──> hull_archive
-   └───────┴──────────────────────────────────────────────┴──> conserve_audit
+   │       └──────────────────────────────────────────────┴──> conserve_audit
+   └──────────────────────────────────────────────────────────> specimen_board
 ```
+
+`specimen_board` 为三期新增的只读择优投影层：消费 `soak_ranker` 评分与 `decay_gate` 信任裁决、`config/peg_grades.json` 牌号温区，按 `specimen_id` 出独立榜并给出唯一可靠推荐；榜快照、复测台账与漂移基线持久化在 `hull_archive`，由 `pipeline` 统一编排版本发布与对账。
 
 各子包职责如下：
 
@@ -40,4 +43,4 @@ timber_intake
 
 1. **多阶段 PEG 阶梯升温曲线联合排序**：将单一批次的稳态浴液方案扩展为“低分子量预渗透 + 高分子量表层封护”双阶段时序策略，在 `timber_intake` 与 `soak_ranker` 中加入阶段转移约束。
 2. **多沉船考古遗址联邦档案同步**：在 `hull_archive` 现有批次摘要与检查点修订号机制上增加增量快照导出与冲突合并协议，支撑跨博物馆文保实验室共享加固先验权重。
-3. **在线传感器流式漂移校准**：在 `decay_gate` 规则表基础上接入按浸泡槽号滑动维护的探头零点漂移基线，对缓慢漂移的电导率与温控传感器自动修正后再送入排序特征层。
+3. **在线传感器流式漂移校准（三期已落地）**：在 `decay_gate/drift.py` 中按浸泡槽号/探头维护漂移基线与读数信任状态，晚到复测经 `hull_archive.retest_ledger` 幂等登记、覆盖值重放与榜版本发布生效；`specimen_board` 在逐件出榜时执行牌号温区与可靠读数双闸门，旧榜以 `board_snapshots` 不可变留存用于对账，跨代次的漂移/复测事实在并发换版下仍约束当前推荐。

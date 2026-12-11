@@ -15,5 +15,6 @@
   "outlier_z_threshold": 4.2,
   "damped_outlier_weight": 0.05,
   "keel_long_tail_floor_weight": 0.85,
+  "probe_drift_zero_threshold": 3.0,
   "fixed_point_scale": 1000000000000000
 }
